@@ -1,10 +1,11 @@
+// Your web app's Firebase configuration
 // For Firebase JS SDK v7.20.0 and later, measurementId is optional
 const firebaseConfig = {
-  apiKey: "AIzaSyBTSV93o6FXf270o-AnUpNpUt9FZfYTKYM",
-  authDomain: "nav-lab-6ab82.firebaseapp.com",
-  projectId: "nav-lab-6ab82",
-  storageBucket: "nav-lab-6ab82.firebasestorage.app",
-  messagingSenderId: "412857224188",
-  appId: "1:412857224188:web:b7846042bb52c89b63c079",
-  measurementId: "G-6H1XLLKVSE"
+  apiKey: "AIzaSyCpOq_b54PSHTwji1K4Y8IZpjwgx3r0cbc",
+  authDomain: "nav-lab-1.firebaseapp.com",
+  projectId: "nav-lab-1",
+  storageBucket: "nav-lab-1.firebasestorage.app",
+  messagingSenderId: "731610347023",
+  appId: "1:731610347023:web:ebcc54c1b7de3922aa157a",
+  measurementId: "G-95C30BJ6XW"
 };
