@@ -3763,7 +3763,22 @@ function setNet(ok) {
 
 // One request. A reply that is not JSON, an error status, a request the browser blocks, and a request that takes too long
 // each come back as a different ApiError kind. quiet: do not mark the service as down when the request fails (a retry is coming).
+// On the live site, mfapi.in is reached through the site's own address (/mfapi/... is forwarded to https://api.mfapi.in/... by a
+// Render rewrite rule), so the browser never has to accept a cross-site reply. If the rule is missing, the page goes direct as before.
+const PROXY = /^https?:$/.test(location.protocol) && !QS.get('direct') ? `${location.origin}/mfapi` : '';
+let proxyOk = !!PROXY;
 async function getJson(url, signal, timeoutMs, quiet) {
+  if (proxyOk && url.startsWith(API + '/')) {
+    try { return await getJsonOnce(PROXY + url.slice(API.length), signal, timeoutMs, true, true); }
+    catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      if (e && (e.kind === 'shape' || (e.kind === 'http' && e.status === 404))) proxyOk = false;   // no rewrite rule: the site sent its own page back
+      else if (e && e.kind !== 'network') throw e;                                                // a real answer from mfapi.in (busy, slow): no point asking twice
+    }
+  }
+  return getJsonOnce(url, signal, timeoutMs, quiet);
+}
+async function getJsonOnce(url, signal, timeoutMs, quiet, viaProxy) {
   const ctl = new AbortController(), link = () => ctl.abort();
   let timedOut = false;
   if (signal) { if (signal.aborted) ctl.abort(); else signal.addEventListener('abort', link, { once: true }); }
@@ -3780,6 +3795,7 @@ async function getJson(url, signal, timeoutMs, quiet) {
     setNet(true);
     if (res.status === 429) throw new ApiError('rate');
     if (!res.ok) throw new ApiError('http', res.status);
+    if (viaProxy && /text\/html/i.test(res.headers.get('content-type') || '')) throw new ApiError('shape');
     try { return await res.json(); } catch (e) { if (timedOut) throw new ApiError('timeout'); if (e && e.name === 'AbortError') throw e; throw new ApiError('shape'); }
   } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', link); }
 }
@@ -3863,6 +3879,36 @@ async function saveScheme(f) {
   } catch (e) { /* storage can be blocked */ }
 }
 
+// How long to wait: the full history of an old fund is a large file, the days since a saved copy are tiny.
+const FULL_TIMEOUT_MS = 45000, DELTA_TIMEOUT_MS = 25000;
+// A second free source (AMFI data, looked up by ISIN), used only when mfapi.in does not answer.
+const BACKUP_API = 'https://mf.captnemo.in/nav';
+
+// Adds the NAVs published since a saved copy to that copy. Starts a week before its last date so a late correction is picked up.
+async function fetchDelta(code, keep, revive, opt) {
+  const base = revive(keep.fund), dates = base.dates;
+  const d = new Date(dates[dates.length - 1] + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() - 7);
+  const since = d.toISOString().slice(0, 10), enc = encodeURIComponent(code);
+  const url = isSif(code) ? `${SIF_API}/nav?scheme=${enc}&since=${since}` : `${API}/mf/${enc}?startDate=${since}`;
+  const j = await getJsonRetry(url, opt && opt.signal, opt && opt.onWait, DELTA_TIMEOUT_MS);
+  if (!j || !Array.isArray(j.data)) throw new ApiError('shape');
+  const old = dates.map((x, i) => [x, base.nav[i]]);
+  const fund = makeFund(old.concat(parseRows(j.data)), Object.assign({}, base, { source: 'api', ext: null }));
+  delete fund.staleAt;
+  return fund;
+}
+
+// The whole history from the backup source: { ISIN, name, historical_nav: [["2026-12-03", 56.71], ...] }.
+async function fetchBackup(isin, meta, opt) {
+  const j = await getJson(`${BACKUP_API}/${encodeURIComponent(isin)}`, opt && opt.signal, FULL_TIMEOUT_MS, true);
+  const pairs = (j && Array.isArray(j.historical_nav) ? j.historical_nav : [])
+    .map((r) => [toIso(r && r[0]), +(r && r[1])]).filter((r) => r[0] && Number.isFinite(r[1]) && r[1] > 0);
+  if (pairs.length < 2) throw new ApiError('empty');
+  const fund = makeFund(pairs, Object.assign({}, meta, { source: 'api', ext: null, isin, name: meta.name || j.name || `Scheme ${meta.code}` }));
+  delete fund.staleAt;
+  return fund;
+}
+
 // opt: { force } skips every saved copy and asks the service; { signal }; { onWait } is told when a retry is coming.
 // The fund comes back with _from: 'network' (just fetched), 'saved' (a recent copy) or staleAt (an old copy, because the service did not answer).
 async function fetchScheme(code, opt) {
@@ -3872,9 +3918,24 @@ async function fetchScheme(code, opt) {
   const keep = saved && saved.fund && Array.isArray(saved.fund.dates) && saved.fund.dates.length > 1 ? saved : null;
   const revive = (x) => Object.assign({ source: 'api', ext: null }, x);
   if (!force && keep && Date.now() - keep.at < SCHEME_TTL) { const f = revive(keep.fund); f._from = 'saved'; schemeCache.set(code, f); return f; }
+  // 1) A saved copy exists: ask only for the days since it (a few hundred bytes), so a slow connection rarely times out.
+  let deltaErr = null;
+  if (keep) {
+    try {
+      const fund = await fetchDelta(code, keep, revive, opt);
+      fund._from = 'network';
+      schemeCache.set(code, fund);
+      saveScheme(fund);
+      return fund;
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      deltaErr = e;      // the service did not answer even the small request: the large one would only wait longer, so go straight to the backup
+    }
+  }
   try {
+    if (deltaErr && ['network', 'timeout', 'rate', 'blocked'].includes(deltaErr.kind)) throw deltaErr;
     const url = sif ? `${SIF_API}/nav?scheme=${encodeURIComponent(code)}` : `${API}/mf/${encodeURIComponent(code)}`;
-    const j = await getJsonRetry(url, opt && opt.signal, opt && opt.onWait, 20000);
+    const j = await getJsonRetry(url, opt && opt.signal, opt && opt.onWait, FULL_TIMEOUT_MS);
     const pairs = parseRows(j && j.data);
     if (pairs.length < 2) throw new ApiError('empty');
     const m = sif
@@ -3892,6 +3953,18 @@ async function fetchScheme(code, opt) {
     if (e && e.name === 'AbortError') throw e;
     let err = e;
     if (e && e.kind === 'network' && await serviceAnswers(0, sif)) { setNet(true); err = new ApiError('blocked'); }   // it answered, the page just could not read the reply
+    // 3) mfapi.in did not answer: try the second free source (AMFI data by ISIN) before falling back to the saved copy.
+    const listed = U.items.find((it) => it.c === String(code));
+    const isin = (keep && keep.fund && keep.fund.isin) || (listed && listed.i) || '';
+    if (!sif && isin) {
+      try {
+        const fund = await fetchBackup(isin, keep ? revive(keep.fund) : { code, name: listed ? listed.n : '', house: listed ? listed.h : '', category: listed ? listed.g : '', type: listed ? listed.t : '' }, opt);
+        fund._from = 'network';
+        schemeCache.set(code, fund);
+        saveScheme(fund);
+        return fund;
+      } catch (e2) { if (e2 && e2.name === 'AbortError') throw e2; }
+    }
     if (keep) { const f = revive(keep.fund); f.staleAt = keep.at; return f; }
     throw err;
   }
