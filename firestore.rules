@@ -1,0 +1,43 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Every person has one private space: users/<their own sign-in id>/docs/<item>.
+    // An item is one of: lists (watchlists), favs (favorite indicators), inds (the indicators on the chart),
+    // view (chart style, bar size, scale),
+    // or draw:<scheme code> (the lines drawn on that one fund). Only the signed-in owner can read or change their own space.
+    match /users/{uid}/docs/{item} {
+
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+
+      allow create: if request.auth != null && request.auth.uid == uid
+        && validItem(item)
+        && validShape()
+        && request.resource.data.version == 1;
+
+      allow update: if request.auth != null && request.auth.uid == uid
+        && validItem(item)
+        && validShape()
+        && request.resource.data.version == resource.data.version + 1;
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function validItem(item) {
+      return item.matches('^(lists|favs|inds|view|draw:(SIF-)?[0-9]{1,7})$');
+    }
+
+    function validShape() {
+      return request.resource.data.keys().hasOnly(['v', 'version', 'updated'])
+        && request.resource.data.keys().hasAll(['v', 'version', 'updated'])
+        && request.resource.data.v is string
+        && request.resource.data.v.size() <= 400000
+        && request.resource.data.version is int
+        && request.resource.data.updated is number;
+    }
+  }
+}
